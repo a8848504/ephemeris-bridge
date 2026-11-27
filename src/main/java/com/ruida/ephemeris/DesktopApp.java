@@ -11,22 +11,23 @@ import java.nio.file.*;
 import java.util.Properties;
 import java.util.function.Consumer;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ExecutionException;
 
 final class DesktopApp {
     private final JFrame frame = new JFrame("汇聚星历同步  v" + DesktopUpdates.CURRENT);
     private final JButton update = new JButton("在线升级");
+    private final JLabel versionStatus = new JLabel();
+    private DesktopUpdates.Version lastNotified;
     private final DesktopUpdates updates = new DesktopUpdates();
     private final JComboBox<String> modes = new JComboBox<>(new String[]{"现场端 · 写入 Redis", "云端 · 获取星历"});
     private final JLabel status = new JLabel("已停止");
     private final JLabel file = new JLabel();
     private final JPanel forms = new JPanel(new CardLayout());
     private final JTabbedPane tabs = new JTabbedPane();
-    private final JTextArea logs = new JTextArea();
+    private final RuntimeLogPanel logs = new RuntimeLogPanel();
     private final JButton load = new JButton("导入配置…"), save = new JButton("保存配置");
     private final JButton start = new JButton("启动服务"), stop = new JButton("停止服务");
-    private final ArrayBlockingQueue<String> pendingLogs = new ArrayBlockingQueue<>(500);
     private final ProfileForm local, cloud;
     private Bridge active;
     private boolean closing;
@@ -60,6 +61,8 @@ final class DesktopApp {
         tools.add(status);
         tools.add(update);
         header.add(tools, BorderLayout.LINE_END);
+        header.add(versionStatus, BorderLayout.PAGE_END);
+        versionStatus.setBorder(new EmptyBorder(5, 6, 0, 0));
         layout.add(header, BorderLayout.PAGE_START);
         for (ProfileForm form : new ProfileForm[]{local, cloud}) {
             JScrollPane pane = new JScrollPane(form);
@@ -67,11 +70,7 @@ final class DesktopApp {
             forms.add(pane, form.role);
         }
         tabs.addTab("运行配置", forms);
-        logs.setEditable(false);
-        logs.setLineWrap(true);
-        logs.setWrapStyleWord(true);
-        logs.setMargin(new Insets(8, 10, 8, 10));
-        tabs.addTab("运行日志", new JScrollPane(logs));
+        tabs.addTab("运行日志", logs);
         layout.add(tabs);
         JPanel footer = new JPanel(new BorderLayout(0, 8));
         footer.add(file, BorderLayout.PAGE_START);
@@ -99,7 +98,7 @@ final class DesktopApp {
                 }
             }
         });
-        update.addActionListener(e -> checkUpdate());
+        update.addActionListener(e -> checkUpdate(true));
         modes.setSelectedIndex(cloudMode ? 1 : 0);
         modes.addActionListener(e -> selectMode());
         load.addActionListener(e -> importProfile());
@@ -122,12 +121,15 @@ final class DesktopApp {
                 catch (IOException | IllegalArgumentException e) { problem("读取配置失败 " + form.path, e); }
             }
         }
-        Timer timer = new Timer(200, e -> flushLogs());
+        Timer timer = new Timer(200, e -> logs.flush());
+        Timer periodicCheck = new Timer(Math.toIntExact(TimeUnit.HOURS.toMillis(6)), e -> checkUpdate(false));
         frame.addWindowListener(new WindowAdapter() {
-            @Override public void windowClosed(WindowEvent e) { timer.stop(); }
+            @Override public void windowClosed(WindowEvent e) { timer.stop(); periodicCheck.stop(); }
         });
         timer.start();
         if (resume && resumeReady) apply(true);
+        checkUpdate(false);
+        periodicCheck.start();
     }
 
     private ProfileForm current() { return modes.getSelectedIndex() == 0 ? local : cloud; }
@@ -154,7 +156,7 @@ final class DesktopApp {
         ProfileForm form = current();
         try {
             Properties values = form.values();
-            Bridge service = new Bridge(form.role, new Settings(values), this::append);
+            Bridge service = new Bridge(form.role, new Settings(values), logs::append);
             if (launch && form.role.equals("cloud") && (values.getProperty("provider.url").contains("YOUR_COMPID")
                     || values.getProperty("provider.url").contains("YOUR_TOKEN")))
                 throw new IllegalArgumentException("请在厂家地址中填写实际的 compid 和 token");
@@ -184,7 +186,7 @@ final class DesktopApp {
                 catch (ExecutionException e) {
                     Throwable cause = e.getCause();
                     String message = cause instanceof BindException ? "请检查监听地址和端口是否被占用" : cause.getMessage();
-                    append(Bridge.logLine("启动或运行失败  " + message));
+                    logs.append(Bridge.logLine("启动或运行失败  " + message));
                     status.setText("启动或运行失败");
                     if (!closing) JOptionPane.showMessageDialog(frame, message, "服务错误", JOptionPane.ERROR_MESSAGE);
                 } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
@@ -194,48 +196,62 @@ final class DesktopApp {
         }.execute();
     }
 
-    private void checkUpdate() {
+    private void checkUpdate(boolean manual) {
+        if (!update.isEnabled() || closing || restartCode != 0) return;
         update.setEnabled(false);
-        update.setText("检查中…");
-        background(updates::latest, found -> {
-            if (found.isEmpty()) {
-                readyToUpdate();
-                JOptionPane.showMessageDialog(frame, "当前已是最新稳定版 v" + DesktopUpdates.CURRENT);
+        versionStatus.setText("正在检查 GitHub 最新版本…");
+        background(updates::latest, check -> {
+            String summary = check.description(DesktopUpdates.CURRENT);
+            versionStatus.setText(summary);
+            if (check.upgrade().isEmpty()) {
+                update.setEnabled(true);
+                if (manual) JOptionPane.showMessageDialog(frame, summary, "版本检查", JOptionPane.INFORMATION_MESSAGE);
                 return;
             }
-            DesktopUpdates.Release release = found.get();
-            String note = active == null ? "重启后将载入已保存的配置。" : "升级后将恢复当前服务。";
-            if (JOptionPane.showConfirmDialog(frame, "发现 v" + release.version() + "，现在升级？\n" + note,
-                    "在线升级", JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) {
-                readyToUpdate();
+            DesktopUpdates.Release release = check.upgrade().orElseThrow();
+            if (!manual && release.version().equals(lastNotified)) {
+                update.setEnabled(true);
                 return;
             }
-            update.setText("下载中…");
+            lastNotified = release.version();
+            String note = active == null ? "升级后会载入已保存的配置。" : "升级后会恢复当前服务。";
+            Object[] choices = {"立即升级", "稍后"};
+            int choice = JOptionPane.showOptionDialog(frame, summary + "。\n" + note, "发现新版本",
+                    JOptionPane.DEFAULT_OPTION, JOptionPane.INFORMATION_MESSAGE, null, choices, choices[0]);
+            if (choice != 0) {
+                update.setEnabled(true);
+                return;
+            }
+            versionStatus.setText("正在下载 v" + release.version() + "…");
             background(() -> { updates.download(release); return release; }, installed -> {
-                append(Bridge.logLine("已校验升级包 v" + installed.version() + "，正在重启"));
+                logs.append(Bridge.logLine("已校验升级包 v" + installed.version() + "，正在重启"));
                 restartCode = DesktopLauncher.reopenCode(current() == cloud, active != null && stop.isEnabled());
                 if (active == null) System.exit(restartCode);
                 else stopService();
+            }, error -> {
+                versionStatus.setText(summary);
+                updateError("下载升级包失败", error, true);
             });
+        }, error -> {
+            versionStatus.setText("版本检查失败，可点击“在线升级”重试");
+            updateError("版本检查失败", error, manual);
         });
     }
 
-    private void readyToUpdate() {
-        update.setText("在线升级");
+    private void updateError(String title, Throwable cause, boolean notify) {
         update.setEnabled(true);
+        logs.append(Bridge.logLine(title + "  " + cause.getMessage()));
+        if (notify) problem(title, cause);
     }
 
-    private <T> void background(Callable<T> task, Consumer<T> success) {
+    private <T> void background(Callable<T> task, Consumer<T> success, Consumer<Throwable> failure) {
         new SwingWorker<T, Void>() {
             @Override protected T doInBackground() throws Exception { return task.call(); }
             @Override protected void done() {
                 if (closing || !frame.isDisplayable()) return;
                 try { success.accept(get()); }
-                catch (ExecutionException e) {
-                    readyToUpdate();
-                    append(Bridge.logLine("在线升级失败  " + e.getCause().getMessage()));
-                    problem("在线升级失败", e.getCause());
-                } catch (InterruptedException e) { Thread.currentThread().interrupt(); readyToUpdate(); }
+                catch (ExecutionException e) { failure.accept(e.getCause()); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); failure.accept(e); }
             }
         }.execute();
     }
@@ -254,26 +270,6 @@ final class DesktopApp {
         save.setEnabled(!running);
         start.setEnabled(!running);
         stop.setEnabled(running);
-    }
-
-    private void append(String message) {
-        if (!pendingLogs.offer(message)) {
-            pendingLogs.poll();
-            pendingLogs.offer(message);
-        }
-    }
-
-    private void flushLogs() {
-        String text;
-        StringBuilder batch = new StringBuilder();
-        while ((text = pendingLogs.poll()) != null) batch.append(text).append('\n');
-        if (batch.length() == 0) return;
-        logs.append(batch.toString());
-        if (logs.getLineCount() > 600) {
-            try { logs.replaceRange("", 0, logs.getLineStartOffset(logs.getLineCount() - 500)); }
-            catch (javax.swing.text.BadLocationException ignored) {}
-        }
-        logs.setCaretPosition(logs.getDocument().getLength());
     }
 
     private void problem(String title, Throwable error) {

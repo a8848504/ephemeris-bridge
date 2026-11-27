@@ -29,11 +29,22 @@ class DesktopUpdatesTest {
 
     @Test void selectsNewerStableReleaseWithVerifiedAsset() throws IOException {
         String json = metadata("sha256:" + "a".repeat(64));
-        assertEquals(next, DesktopUpdates.parseRelease(json, old).orElseThrow().version());
-        assertTrue(DesktopUpdates.parseRelease(json, next).isEmpty());
-        assertTrue(DesktopUpdates.parseRelease(json.replace("false","true"), old).isEmpty());
+        var check = DesktopUpdates.parseRelease(json, old);
+        assertEquals(next, check.upgrade().orElseThrow().version());
+        assertEquals("当前 v1.2.9，可升级至 v1.2.10", check.description(old));
+        var current = DesktopUpdates.parseRelease(json, next);
+        assertTrue(current.upgrade().isEmpty());
+        assertEquals("当前 v1.2.10，已是最新版本", current.description(next));
+        assertThrows(IOException.class, () -> DesktopUpdates.parseRelease(json.replace("false","true"), old));
         assertThrows(IOException.class, () -> DesktopUpdates.parseRelease(metadata(""), old));
         assertThrows(IOException.class, () -> DesktopUpdates.parseRelease(json.replace("ephemeris-bridge.jar","other.jar"), old));
+    }
+
+    @Test void distinguishesAnInstalledVersionAheadOfThePublishedOne() throws IOException {
+        var installed = DesktopUpdates.Version.parse("1.3.0");
+        var result = DesktopUpdates.parseRelease(metadata("sha256:" + "a".repeat(64)), installed);
+        assertTrue(result.upgrade().isEmpty());
+        assertEquals("当前 v1.3.0 高于 GitHub 稳定版 v1.2.10", result.description(installed));
     }
 
     private byte[] jar(String version) throws IOException {

@@ -42,6 +42,14 @@ final class DesktopUpdates {
     }
 
     record Release(Version version, String tag, long size, String hash) {}
+    record Check(Version latestVersion, Optional<Release> upgrade) {
+        String description(Version current) {
+            if (upgrade.isPresent()) return "当前 v" + current + "，可升级至 v" + latestVersion;
+            if (current.equals(latestVersion)) return "当前 v" + current + "，已是最新版本";
+            return "当前 v" + current + " 高于 GitHub 稳定版 v" + latestVersion;
+        }
+    }
+
     private static Version versionFrom(InputStream in) throws IOException {
         if (in == null) throw new IOException("升级包缺少版本信息");
         Properties values = new Properties();
@@ -55,7 +63,7 @@ final class DesktopUpdates {
                 : Path.of(local, "Ruida", "EphemerisBridge");
     }
 
-    Optional<Release> latest() throws IOException {
+    Check latest() throws IOException {
         URI uri = URI.create("https://api.github.com/repos/" + REPO + "/releases/latest");
         try (InputStream in = open(uri, "application/vnd.github+json")) {
             byte[] body = in.readNBytes(1024 * 1024 + 1);
@@ -64,20 +72,20 @@ final class DesktopUpdates {
         }
     }
 
-    static Optional<Release> parseRelease(String json, Version current) throws IOException {
+    static Check parseRelease(String json, Version current) throws IOException {
         try {
             JSONObject release = new JSONObject(json);
-            if (release.getBoolean("draft") || release.getBoolean("prerelease")) return Optional.empty();
+            if (release.getBoolean("draft") || release.getBoolean("prerelease")) throw new IOException("GitHub 未返回正式发布的稳定版");
             String tag = release.getString("tag_name");
             Version version = Version.parse(tag.startsWith("v") ? tag.substring(1) : tag);
-            if (version.compareTo(current) <= 0) return Optional.empty();
+            if (version.compareTo(current) <= 0) return new Check(version, Optional.empty());
             for (Object obj : release.getJSONArray("assets")) {
                 if (!(obj instanceof JSONObject asset) || !ASSET.equals(asset.optString("name"))) continue;
                 String digest = asset.optString("digest");
                 long size = asset.getLong("size");
                 if (!digest.matches("sha256:[0-9a-f]{64}") || size <= 0 || size > MAX_SIZE)
                     throw new IOException("GitHub 升级包缺少有效的大小或 SHA-256");
-                return Optional.of(new Release(version, tag, size, digest.substring(7)));
+                return new Check(version, Optional.of(new Release(version, tag, size, digest.substring(7))));
             }
             throw new IOException("此版本尚未发布 " + ASSET);
         } catch (JSONException | IllegalArgumentException e) { throw new IOException("GitHub 版本信息格式无效", e); }
