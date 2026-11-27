@@ -1,0 +1,6 @@
+/target/
+/.idea/
+*.iml
+/config/cloud.properties
+/config/local.properties
+*.log

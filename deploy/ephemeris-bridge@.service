@@ -1,0 +1,16 @@
+[Unit]
+Description=Ruida ephemeris bridge (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/opt/ephemeris-bridge
+LoadCredential=settings:/etc/ephemeris-bridge/%i.properties
+ExecStart=/usr/bin/java -jar /opt/ephemeris-bridge/ephemeris-bridge.jar %i ${CREDENTIALS_DIRECTORY}/settings
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
